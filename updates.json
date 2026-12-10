@@ -1,0 +1,12 @@
+{
+  "addons": {
+    "discord-channel-exporter@dce.local": {
+      "updates": [
+        {
+          "version": "1.7.0",
+          "update_link": "https://github.com/LegendaryDoors/discord-channel-exporter/releases/download/v1.7.0-firefox/discord-channel-exporter-1.7.0-firefox.xpi"
+        }
+      ]
+    }
+  }
+}

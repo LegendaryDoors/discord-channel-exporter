@@ -21,6 +21,8 @@ OUT_DIR = DIST / "firefox"
 GECKO_ID = "discord-channel-exporter@dce.local"
 # data_collection_permissions needs 140 on desktop and 142 on Android.
 MIN_VERSION = "142.0"
+# Firefox checks this file daily and installs newer signed versions it lists.
+UPDATE_URL = "https://raw.githubusercontent.com/LegendaryDoors/discord-channel-exporter/main/updates.json"
 
 INCLUDE = [
     "background.js",
@@ -51,6 +53,7 @@ def firefox_manifest(manifest: dict) -> dict:
             "strict_min_version": MIN_VERSION,
             # Nothing is sent to the developer or any third party.
             "data_collection_permissions": {"required": ["none"]},
+            "update_url": UPDATE_URL,
         }
     }
     return m
