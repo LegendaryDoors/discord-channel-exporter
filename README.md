@@ -85,14 +85,12 @@ To update: pull the new code, click the ↻ **reload** icon on the extension's c
 Requires Firefox 142 or newer.
 
 1. Download `discord-channel-exporter-<version>-firefox.xpi` from [Releases](../../releases/latest).
-2. Install it. The file isn't signed by Mozilla, which decides how:
-   - **Firefox Developer Edition, Nightly, ESR or a Firefox fork:** open `about:config` and set `xpinstall.signatures.required` to `false` (one time only). Then open `about:addons`, click ⚙ → **Install Add-on From File…** and pick the `.xpi`.
-   - **Regular Firefox:** only temporary installs are allowed. Open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on…** and pick the `.xpi`. It is removed when Firefox restarts.
+2. Drag the file onto a Firefox window, or open `about:addons`, click ⚙ → **Install Add-on From File…** and pick it. Click **Add**.
 3. Refresh any open Discord tab.
 
-To update, install the newer `.xpi` the same way. Your settings carry over.
+Firefox installs updates automatically.
 
-**Build from source (optional):** `python3 tools/build-firefox.py` writes the `.xpi` to `dist/`. It needs only Python 3.
+**Build from source (optional):** `python3 tools/build-firefox.py` writes an unsigned `.xpi` to `dist/`. Unsigned builds only install permanently on Firefox Developer Edition, Nightly, ESR or a fork with `xpinstall.signatures.required` set to `false`. Regular Firefox can load them temporarily from `about:debugging`.
 
 ---
 
@@ -202,7 +200,7 @@ A 50-channel server over "All time" is a lot of requests and a long wait. Start 
 - **Role filters & member lookups** — resolving roles costs one extra request per distinct author; users who left the server have no roles and are excluded by role filters.
 - **Private threads / channels you can't see** — the API returns what your account can read, nothing more. Forum enumeration only lists *public* archived threads.
 - **Discord changes its API** — this targets `api/v9` and Discord's current web client. If Discord changes the token storage or endpoints, the extension will stop working until it's updated.
-- **Browsers**: Chrome / Chromium and Firefox 142+. The Firefox package isn't signed by Mozilla, see [Install](#install).
+- **Browsers**: Chrome / Chromium and Firefox 142+.
 
 ---
 
