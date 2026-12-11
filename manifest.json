@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Discord Channel Exporter",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "Export Discord channels, DMs, forums and voice chats from Discord Web \u2014 JSON, CSV, Markdown, text, HTML transcript, print/PDF, offline ZIP, or a whole-server batch ZIP.",
   "permissions": [
     "storage",

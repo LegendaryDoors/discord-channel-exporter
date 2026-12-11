@@ -136,6 +136,9 @@
     threadsDone: 0,
     currentThread: null,
     batch: null,             // multi-channel batch progress (see runBatchJob)
+    sinceLastExport: false,  // start each channel right after its last completed export
+    newestTs: null,          // newest in-range message seen (filters aside), for the next "since last export"
+    empty: false,            // the run found no messages to export, so nothing was downloaded
   };
 
   function publicState() {
@@ -181,7 +184,9 @@
       threadsTotal: state.threadsTotal,
       threadsDone: state.threadsDone,
       currentThread: state.currentThread,
-      batch: state.batch ? { active: state.batch.active, index: state.batch.index, total: state.batch.total, channelName: state.batch.channelName, phase: state.batch.phase, percent: state.batch.percent, done: state.batch.done, failed: state.batch.failed, messages: state.batch.messages, zipPercent: state.batch.zipPercent } : null,
+      batch: state.batch ? { active: state.batch.active, index: state.batch.index, total: state.batch.total, channelName: state.batch.channelName, phase: state.batch.phase, percent: state.batch.percent, done: state.batch.done, failed: state.batch.failed, empty: state.batch.empty, messages: state.batch.messages, zipPercent: state.batch.zipPercent } : null,
+      sinceLastExport: state.sinceLastExport,
+      empty: state.empty,
       filtersActive: Boolean(state.filters?.active),
       filterSummary: state.filters?.active && self.DCEFilterEngine ? self.DCEFilterEngine.describe(state.filters) : [],
     };
@@ -224,6 +229,9 @@
       threadsTotal: 0, threadsDone: 0, currentThread: null,
       batch: null,
       printHtml: null, // release the previous print view's HTML
+      sinceLastExport: Boolean(opts.sinceLastExport),
+      newestTs: null,
+      empty: false,
     });
   }
 
@@ -425,6 +433,7 @@
     if (Number.isNaN(ts)) return 'skip';
     if (state.startMs !== null && ts < state.startMs) return 'stop';
     if (ts > state.endMs) return 'skip';
+    if (state.newestTs === null || ts > state.newestTs) state.newestTs = ts;
     if (state.seen.has(m.id)) return 'skip';
     state.scanned++;
     if (state.filters) {
@@ -594,6 +603,34 @@
     return info;
   }
 
+  // ---------- "New since last export" marks ----------
+  // Per channel (or forum) we keep the timestamp of the newest message a completed
+  // export covered. Exporting "since last export" starts just after it.
+  const markKey = (channelId) => `lastExport:${channelId}`;
+
+  async function readMarks(channelIds) {
+    try { return await chrome.storage.local.get(channelIds.map(markKey)); }
+    catch (_) { return {}; }
+  }
+
+  /** Start of a "since last export" run for one channel: after its mark, or all time without one. */
+  function sinceStart(marks, channelId) {
+    const mark = marks[markKey(channelId)];
+    return Number.isFinite(mark?.ts) ? mark.ts + 1 : null;
+  }
+
+  /** Remember what a completed export covered. Never moves a channel's mark backwards. */
+  async function recordMark(channelId, newestTs, startMs) {
+    // No messages in range: everything before the range start is still unexported.
+    const covered = newestTs ?? (startMs !== null ? startMs - 1 : 0);
+    const key = markKey(channelId);
+    try {
+      const prev = (await chrome.storage.local.get(key))[key];
+      const ts = Number.isFinite(prev?.ts) ? Math.max(prev.ts, covered) : covered;
+      await chrome.storage.local.set({ [key]: { ts, at: Date.now() } });
+    } catch (_) {}
+  }
+
   // ---------- Main loop (single channel) ----------
   async function runJob() {
     const token = await requestToken();
@@ -612,6 +649,7 @@
       if (['html', 'zip', 'pdf', 'md', 'txt'].includes(state.format) || wantsRoles) await loadGuildLookups(token);
       compileFilters();
       const info = await prepareChannel(token);
+      if (state.sinceLastExport) state.startMs = sinceStart(await readMarks([state.channelId]), state.channelId);
 
       let result;
       if (info?.isForum) {
@@ -650,6 +688,8 @@
     state.phase = 'scraping';
     state.startedAt = Date.now();
     const exportFmt = ['json', 'csv', 'md', 'txt', 'html'].includes(fmt) ? fmt : 'html';
+    const since = state.sinceLastExport ? await readMarks(channels.map((ch) => ch.id)) : null;
+    const completed = new Map(); // channelId → { newestTs, startMs } for fully scraped channels
 
     try {
       await loadGuildLookups(token);
@@ -668,19 +708,23 @@
         scrapeChannel: async (ch, report) => {
           // Fresh per-channel scrape state; keep shared config/lookups.
           state.messages = []; state.seen = new Set(); state.oldestTs = null; state.scanned = 0; state.matched = 0;
-          state.threadsTotal = 0; state.threadsDone = 0; state.currentThread = null;
+          state.threadsTotal = 0; state.threadsDone = 0; state.currentThread = null; state.newestTs = null;
           state.channelId = ch.id; state.channelName = ch.name;
+          if (since) state.startMs = sinceStart(since, ch.id);
           state.channelInfo = await resolveChannelInfo(ch.id, token);
           state.batch.percent = 0;
           const tick = setInterval(() => report({ percent: Math.round(publicState().progress * 100), count: state.messages.length }), 500);
           try {
             const r = ch.isForum ? await scrapeForum(ch.id, token) : await scrapeChannelMessages(ch.id, token, null);
             if (r === 'cancelled') state.batch.cancelled = true;
+            else completed.set(ch.id, { newestTs: state.newestTs, startMs: state.startMs });
           } finally { clearInterval(tick); }
           report({ percent: 100, count: state.messages.length });
           return [...state.messages].reverse();
         },
         exportChannel: async (ch, msgs) => {
+          // No messages (or nothing new): leave the channel out of the ZIP; manifest.json still lists it.
+          if (!msgs.length) { state.batch.empty++; return null; }
           const blob = await renderSimple(exportFmt, msgs, state.htmlOptions);
           state.batch.done++; state.batch.messages += msgs.length;
           return { ext: exportFmt, data: blob };
@@ -689,9 +733,18 @@
       state.batch.failed = result.results.filter((r) => r.error).length;
       state.batch.results = result.results;
       state.phase = 'idle';
-      const filename = `server_export_${safeFilename(state.guildName || state.guildId, 60, true)}_${fmtDate(state.startMs ?? Date.now())}_to_${fmtDate(state.endMs)}.zip`;
-      await downloadBlob(result.blob, filename);
-      state.batch.filename = filename;
+      const range = since ? `new_${fmtDate(state.endMs)}` : `${fmtDate(state.startMs ?? Date.now())}_to_${fmtDate(state.endMs)}`;
+      const filename = `server_export_${safeFilename(state.guildName || state.guildId, 60, true)}_${range}.zip`;
+      // No messages anywhere: skip the download (unless failures or a stop need the manifest).
+      if (!state.batch.messages && !state.batch.failed && !state.cancelRequested) state.empty = true;
+      else {
+        await downloadBlob(result.blob, filename);
+        state.batch.filename = filename;
+      }
+      for (const r of result.results) {
+        const c = completed.get(r.id);
+        if (c && !r.error) await recordMark(r.id, c.newestTs, c.startMs);
+      }
       state.status = state.cancelRequested ? 'cancelled' : 'done';
     } catch (err) {
       state.status = 'error';
@@ -933,13 +986,20 @@
             htmlOptions: msg.htmlOptions,
             filters: msg.filters || null,
             forumAll: msg.forumAll !== false,
+            sinceLastExport: msg.sinceLastExport,
           });
           sendResponse({ ok: true, state: publicState() });
           runJob().then(async () => {
             if (state.status !== 'done' || msg.autoExport === false) return;
             try {
+              if (!state.messages.length) {
+                state.empty = true; // never download an empty file
+                await recordMark(state.channelId, state.newestTs, state.startMs);
+                return;
+              }
               const r = await exportNow(state.format);
               if (!r?.ok) { state.status = 'error'; state.error = r?.error || 'Export failed.'; state.errorCode = 'EXPORT'; }
+              else await recordMark(state.channelId, state.newestTs, state.startMs);
             } catch (err) {
               state.status = 'error'; state.error = `Export failed: ${err?.message || err}`; state.errorCode = 'EXPORT';
               state.exporting = false; state.phase = 'idle';
@@ -979,9 +1039,10 @@
             channelId: channels[0].id, guildId,
             startMs: msg.startMs ?? null, endMs: msg.endMs ?? Date.now(),
             format: msg.format, htmlOptions: msg.htmlOptions, filters: msg.filters || null, forumAll: true,
+            sinceLastExport: msg.sinceLastExport,
           });
           state.guildName = msg.guildName || null;
-          state.batch = { active: true, index: 0, total: channels.length, channelName: channels[0].name, phase: 'scrape', percent: 0, done: 0, failed: 0, messages: 0, zipPercent: 0, results: null, filename: null, cancelled: false };
+          state.batch = { active: true, index: 0, total: channels.length, channelName: channels[0].name, phase: 'scrape', percent: 0, done: 0, failed: 0, empty: 0, messages: 0, zipPercent: 0, results: null, filename: null, cancelled: false };
           sendResponse({ ok: true, state: publicState() });
           runBatchJob(channels, msg.format);
           break;

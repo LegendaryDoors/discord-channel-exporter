@@ -86,10 +86,12 @@
         messages = await scrapeChannel(ch, (p) => onProgress?.({ ...base, phase: 'scrape', ...p }));
         onProgress?.({ ...base, phase: 'export', percent: 100 });
         const out = await exportChannel(ch, messages);
-        ext = out.ext;
-        const folder = ch.categoryName ? `${root}/${safe(ch.categoryName)}` : root;
-        path = alloc(`${folder}/${safe(ch.name)}.${ext}`);
-        entries.push({ path, data: out.data });
+        if (out) { // null: nothing to write for this channel
+          ext = out.ext;
+          const folder = ch.categoryName ? `${root}/${safe(ch.categoryName)}` : root;
+          path = alloc(`${folder}/${safe(ch.name)}.${ext}`);
+          entries.push({ path, data: out.data });
+        }
       } catch (e) {
         error = e?.message || String(e);
       }

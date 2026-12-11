@@ -3,7 +3,7 @@
   const $ = (id) => document.getElementById(id);
   const els = {
     guildId: $('guildId'), channelId: $('channelId'), contextHint: $('contextHint'), btnGrantAccess: $('btnGrantAccess'),
-    presets: $('presets'), startDate: $('startDate'), endDate: $('endDate'),
+    presets: $('presets'), startDate: $('startDate'), endDate: $('endDate'), sinceHint: $('sinceHint'),
     format: $('format'), statusPill: $('statusPill'), barFill: $('barFill'),
     htmlOptions: $('htmlOptions'), embedMode: $('embedMode'), theme: $('theme'), phaseLine: $('phaseLine'),
     embedRow: $('embedRow'), htmlHint: $('htmlHint'), zipHint: $('zipHint'), pdfHint: $('pdfHint'), printRow: $('printRow'), autoPrint: $('autoPrint'),
@@ -60,6 +60,8 @@
   }
   // Local-midnight boundaries: start of startDate → end of endDate (23:59:59.999)
   function rangeToMs() {
+    // "New since last export": the content script picks each channel's start.
+    if (ui.preset === 'new') return { startMs: null, endMs: Date.now() };
     const startMs = ui.start ? new Date(ui.start + 'T00:00:00').getTime() : null;
     const endMs = ui.end ? new Date(ui.end + 'T23:59:59.999').getTime() : Date.now();
     return { startMs, endMs: Math.min(endMs, Date.now()) };
@@ -81,6 +83,7 @@
       els.startDate.value = r.start; els.endDate.value = r.end;
     }
     saveSettings();
+    refreshSince();
   }
   const FORMATS = ['json', 'csv', 'md', 'txt', 'html', 'pdf', 'zip'];
   function applyFormat(f) {
@@ -249,13 +252,46 @@
     els.btnStartBatch.hidden = !batch;
     els.forumRow.hidden = batch || !(lastChannelInfo?.isForum || lastChannelInfo?.parentIsForum);
     saveSettings();
+    refreshSince();
     if (batch && !tree && tabId !== null) loadTree();
   }
   els.modeTabs.addEventListener('click', (e) => {
     const b = e.target.closest('button[data-mode]');
     if (b) applyMode(b.dataset.mode);
   });
-  els.forumAll.addEventListener('change', () => { ui.forumAll = els.forumAll.checked; saveSettings(); });
+  els.forumAll.addEventListener('change', () => { ui.forumAll = els.forumAll.checked; saveSettings(); refreshSince(); });
+
+  // ---------- "New since last export" ----------
+  // content.js stores { ts: newest exported message, at: export time } per channel under this key.
+  const markKey = (channelId) => `lastExport:${channelId}`;
+  function exportTargetId() {
+    const ctx = parseUrlCtx();
+    if (!ctx) return null;
+    // Same rule as the content script: a forum post with "all posts" on exports the whole forum.
+    const info = lastChannelInfo;
+    if (info?.isThread && info.parentIsForum && info.parentId && ui.forumAll !== false) return info.parentId;
+    return ctx.channelId;
+  }
+  async function refreshSince() {
+    const on = ui.preset === 'new';
+    els.sinceHint.hidden = !on;
+    if (!on) return;
+    let mark = null;
+    let text = 'Each channel exports only messages newer than its last export. Channels never exported here are exported in full.';
+    if (ui.mode !== 'batch') {
+      const id = exportTargetId();
+      if (id) mark = (await chrome.storage.local.get(markKey(id)))[markKey(id)] || null;
+      if (ui.preset !== 'new') return; // changed while reading storage
+      const when = mark ? new Date(mark.at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '';
+      text = !id ? '' : mark ? `Only messages newer than your last export of this channel (${when}).` : 'This channel has not been exported here before, so everything is new.';
+    }
+    ui.start = mark ? toISODate(new Date(mark.ts)) : '';
+    els.startDate.value = ui.start;
+    els.sinceHint.textContent = text;
+  }
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && Object.keys(changes).some((k) => k.startsWith('lastExport:'))) refreshSince();
+  });
 
   function renderChannelInfo(info) {
     lastChannelInfo = info || null;
@@ -393,7 +429,7 @@
     els.batchLine.hidden = !b;
     if (b) {
       els.batchLine.innerHTML = '';
-      els.batchLine.appendChild(document.createTextNode(b.active ? batchText(b, s) : `Batch ${s.status === 'cancelled' ? 'stopped' : 'finished'}: ${fmtNum(b.done)}/${fmtNum(b.total)} channels, ${fmtNum(b.messages)} messages${b.failed ? `, ${b.failed} failed` : ''}`));
+      els.batchLine.appendChild(document.createTextNode(b.active ? batchText(b, s) : `Batch ${s.status === 'cancelled' ? 'stopped' : 'finished'}: ${fmtNum(b.done)}/${fmtNum(b.total)} channels, ${fmtNum(b.messages)} messages${b.empty ? `, ${b.empty} ${s.sinceLastExport ? 'with nothing new' : 'empty'}` : ''}${b.failed ? `, ${b.failed} failed` : ''}`));
       if (b.active && s.filtersActive) { const sub = document.createElement('span'); sub.className = 'sub'; sub.textContent = `Scanned ${fmtNum(s.scanned)} · matched ${fmtNum(s.matched)} in current channel`; els.batchLine.appendChild(sub); }
     }
     const showMatch = s.filtersActive || (s.scanned > 0 && s.scanned !== s.count);
@@ -427,6 +463,12 @@
 
     if (s.status === 'error') setMessage((s.errorCode === 'AUTH' ? 'Session rejected — reload the Discord tab. ' : s.errorCode === 'FORBIDDEN' ? 'No access to this channel. ' : '') + (s.error || 'Unknown error'), 'error');
     else if (s.exporting) setMessage(s.format === 'zip' ? 'Building ZIP archive… (keep this tab open)' : s.format === 'pdf' ? 'Rendering print view…' : `Building ${String(s.format).toUpperCase()} export…`);
+    else if (s.status === 'done' && s.empty) {
+      // Nothing was downloaded; say why.
+      const what = `No ${s.sinceLastExport ? 'new ' : ''}messages${s.filtersActive ? ' matching your filters' : ''}`;
+      const where = s.batch ? 'in the selected channels' : `in #${s.channelName || s.channelId}`;
+      setMessage(`${what} ${where} ${s.sinceLastExport ? (s.batch ? 'since their last export' : 'since your last export') : 'for this date range'}. Nothing was downloaded.`, 'ok');
+    }
     else if (s.batch && !s.batch.active && s.status === 'done') setMessage(`Batch done — ${fmtNum(s.batch.messages)} messages from ${fmtNum(s.batch.done)} channels → ${s.batch.filename || 'ZIP downloaded'}.`, 'ok');
     else if (s.batch && !s.batch.active && s.status === 'cancelled') setMessage(`Batch stopped — saved ${fmtNum(s.batch.done)} channels to ZIP.`, 'ok');
     else if (s.status === 'done') setMessage(s.format === 'pdf'
@@ -504,7 +546,7 @@
     if (startMs !== null && startMs > endMs) { setMessage('Start date must be before end date.', 'error'); return; }
     setMessage('');
     if (!regexValid) { setMessage('Fix the regular expression before starting.', 'error'); return; }
-    const r = await sendToTab({ type: 'START', startMs, endMs, format: ui.format, htmlOptions: htmlOptions(), filters: filtersPayload(), forumAll: ui.forumAll !== false });
+    const r = await sendToTab({ type: 'START', startMs, endMs, sinceLastExport: ui.preset === 'new', format: ui.format, htmlOptions: htmlOptions(), filters: filtersPayload(), forumAll: ui.forumAll !== false });
     if (!r) { setMessage('Could not reach the Discord tab. Reload it and try again.', 'error'); return; }
     if (!r.ok) { setMessage(r.error, 'error'); return; }
     render({ context: parseUrlCtx(), state: r.state });
@@ -518,7 +560,7 @@
     if (!channels.length) { setMessage('Select at least one channel.', 'error'); return; }
     setMessage('');
     const r = await sendToTab({
-      type: 'START_BATCH', startMs, endMs, channels,
+      type: 'START_BATCH', startMs, endMs, sinceLastExport: ui.preset === 'new', channels,
       guildId: tree?.guild?.id, guildName: tree?.guild?.name || null,
       format: ui.format, htmlOptions: htmlOptions(), filters: filtersPayload(),
     });
@@ -606,7 +648,7 @@
       return;
     }
     render(r);
-    applyMode(ui.mode || 'single');
+    applyMode(ui.mode || 'single'); // also refreshes the "since last export" hint for this channel
     if (els.filtersDrawer.open) loadRoles(false);
     if (r.state && (r.state.status === 'running' || r.state.status === 'paused' || r.state.exporting || r.state.batch?.active)) startPolling();
   }

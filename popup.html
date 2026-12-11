@@ -61,11 +61,13 @@
       <button data-preset="quarter">This quarter</button>
       <button data-preset="365d">Last 365 days</button>
       <button data-preset="all">All time</button>
+      <button data-preset="new">New since last export</button>
     </div>
     <div class="dates">
       <label>Start <input type="date" id="startDate" /></label>
       <label>End <input type="date" id="endDate" /></label>
     </div>
+    <div class="hint muted" id="sinceHint" hidden></div>
   </section>
 
   <section class="card">
