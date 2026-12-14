@@ -60,7 +60,7 @@
   }
   // Local-midnight boundaries: start of startDate → end of endDate (23:59:59.999)
   function rangeToMs() {
-    // "New since last export": the content script picks each channel's start.
+    // "Unread": the content script picks each channel's start.
     if (ui.preset === 'new') return { startMs: null, endMs: Date.now() };
     const startMs = ui.start ? new Date(ui.start + 'T00:00:00').getTime() : null;
     const endMs = ui.end ? new Date(ui.end + 'T23:59:59.999').getTime() : Date.now();
@@ -261,9 +261,7 @@
   });
   els.forumAll.addEventListener('change', () => { ui.forumAll = els.forumAll.checked; saveSettings(); refreshSince(); });
 
-  // ---------- "New since last export" ----------
-  // content.js stores { ts: newest exported message, at: export time } per channel under this key.
-  const markKey = (channelId) => `lastExport:${channelId}`;
+  // ---------- "Unread" ----------
   function exportTargetId() {
     const ctx = parseUrlCtx();
     if (!ctx) return null;
@@ -272,20 +270,30 @@
     if (info?.isThread && info.parentIsForum && info.parentId && ui.forumAll !== false) return info.parentId;
     return ctx.channelId;
   }
+  const fmtWhen = (ms) => new Date(ms).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   async function refreshSince() {
     const on = ui.preset === 'new';
     els.sinceHint.hidden = !on;
     if (!on) return;
-    let mark = null;
-    let text = 'Each channel exports only messages newer than its last export. Channels never exported here are exported in full.';
+    let startMs = null;
+    let text = 'Discord only marks unread messages in the open channel. Other channels start after their last export, and channels never exported here are skipped.';
     if (ui.mode !== 'batch') {
       const id = exportTargetId();
-      if (id) mark = (await chrome.storage.local.get(markKey(id)))[markKey(id)] || null;
-      if (ui.preset !== 'new') return; // changed while reading storage
-      const when = mark ? new Date(mark.at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '';
-      text = !id ? '' : mark ? `Only messages newer than your last export of this channel (${when}).` : 'This channel has not been exported here before, so everything is new.';
+      const plan = id ? await sendToTab({ type: 'UNREAD_START', channelId: id }) : null;
+      if (ui.preset !== 'new' || ui.mode === 'batch') return; // changed while asking the tab
+      text = '';
+      if (plan?.ok) {
+        startMs = plan.startMs;
+        text = {
+          marker: `Starts at Discord's NEW marker (first unread message, ${fmtWhen(plan.startMs)}).`,
+          unloaded: 'Discord shows unread messages but has not loaded the NEW marker yet. Click the new messages bar at the top of the chat, then open this popup again.',
+          export: `No NEW marker here, so this starts after your last export of this channel (${fmtWhen(plan.at)}).`,
+          none: 'No NEW marker here and no earlier export of this channel, so nothing would be exported. Use another range for a first export.',
+        }[plan.from] || '';
+        if (plan.from !== 'marker' && plan.openMarker) text += ' The NEW marker in this post is not used while "Scrape all forum posts" is on.';
+      }
     }
-    ui.start = mark ? toISODate(new Date(mark.ts)) : '';
+    ui.start = startMs !== null ? toISODate(new Date(startMs)) : '';
     els.startDate.value = ui.start;
     els.sinceHint.textContent = text;
   }
@@ -429,7 +437,7 @@
     els.batchLine.hidden = !b;
     if (b) {
       els.batchLine.innerHTML = '';
-      els.batchLine.appendChild(document.createTextNode(b.active ? batchText(b, s) : `Batch ${s.status === 'cancelled' ? 'stopped' : 'finished'}: ${fmtNum(b.done)}/${fmtNum(b.total)} channels, ${fmtNum(b.messages)} messages${b.empty ? `, ${b.empty} ${s.sinceLastExport ? 'with nothing new' : 'empty'}` : ''}${b.failed ? `, ${b.failed} failed` : ''}`));
+      els.batchLine.appendChild(document.createTextNode(b.active ? batchText(b, s) : `Batch ${s.status === 'cancelled' ? 'stopped' : 'finished'}: ${fmtNum(b.done)}/${fmtNum(b.total)} channels, ${fmtNum(b.messages)} messages${b.empty ? `, ${b.empty} ${s.newOnly ? 'with nothing new' : 'empty'}` : ''}${b.skipped ? `, ${b.skipped} skipped (never exported)` : ''}${b.failed ? `, ${b.failed} failed` : ''}`));
       if (b.active && s.filtersActive) { const sub = document.createElement('span'); sub.className = 'sub'; sub.textContent = `Scanned ${fmtNum(s.scanned)} · matched ${fmtNum(s.matched)} in current channel`; els.batchLine.appendChild(sub); }
     }
     const showMatch = s.filtersActive || (s.scanned > 0 && s.scanned !== s.count);
@@ -465,9 +473,15 @@
     else if (s.exporting) setMessage(s.format === 'zip' ? 'Building ZIP archive… (keep this tab open)' : s.format === 'pdf' ? 'Rendering print view…' : `Building ${String(s.format).toUpperCase()} export…`);
     else if (s.status === 'done' && s.empty) {
       // Nothing was downloaded; say why.
-      const what = `No ${s.sinceLastExport ? 'new ' : ''}messages${s.filtersActive ? ' matching your filters' : ''}`;
-      const where = s.batch ? 'in the selected channels' : `in #${s.channelName || s.channelId}`;
-      setMessage(`${what} ${where} ${s.sinceLastExport ? (s.batch ? 'since their last export' : 'since your last export') : 'for this date range'}. Nothing was downloaded.`, 'ok');
+      const filt = s.filtersActive ? ' matching your filters' : '';
+      const chan = `#${s.channelName || s.channelId}`;
+      let text;
+      if (!s.newOnly) text = `No messages${filt} in ${s.batch ? 'the selected channels' : chan} for this date range.`;
+      else if (s.batch) text = `No new messages${filt} in the selected channels${s.batch.skipped ? ` (${s.batch.skipped} never exported, skipped)` : ''}.`;
+      else if (s.newFrom === 'none') text = `No NEW marker in ${chan} and no earlier export to start from.`;
+      else if (s.newFrom === 'marker') text = `No unread messages${filt} in ${chan}.`;
+      else text = `No messages${filt} in ${chan} since your last export.`;
+      setMessage(`${text} Nothing was downloaded.`, 'ok');
     }
     else if (s.batch && !s.batch.active && s.status === 'done') setMessage(`Batch done — ${fmtNum(s.batch.messages)} messages from ${fmtNum(s.batch.done)} channels → ${s.batch.filename || 'ZIP downloaded'}.`, 'ok');
     else if (s.batch && !s.batch.active && s.status === 'cancelled') setMessage(`Batch stopped — saved ${fmtNum(s.batch.done)} channels to ZIP.`, 'ok');
@@ -546,7 +560,7 @@
     if (startMs !== null && startMs > endMs) { setMessage('Start date must be before end date.', 'error'); return; }
     setMessage('');
     if (!regexValid) { setMessage('Fix the regular expression before starting.', 'error'); return; }
-    const r = await sendToTab({ type: 'START', startMs, endMs, sinceLastExport: ui.preset === 'new', format: ui.format, htmlOptions: htmlOptions(), filters: filtersPayload(), forumAll: ui.forumAll !== false });
+    const r = await sendToTab({ type: 'START', startMs, endMs, newOnly: ui.preset === 'new', format: ui.format, htmlOptions: htmlOptions(), filters: filtersPayload(), forumAll: ui.forumAll !== false });
     if (!r) { setMessage('Could not reach the Discord tab. Reload it and try again.', 'error'); return; }
     if (!r.ok) { setMessage(r.error, 'error'); return; }
     render({ context: parseUrlCtx(), state: r.state });
@@ -560,7 +574,7 @@
     if (!channels.length) { setMessage('Select at least one channel.', 'error'); return; }
     setMessage('');
     const r = await sendToTab({
-      type: 'START_BATCH', startMs, endMs, sinceLastExport: ui.preset === 'new', channels,
+      type: 'START_BATCH', startMs, endMs, newOnly: ui.preset === 'new', channels,
       guildId: tree?.guild?.id, guildName: tree?.guild?.name || null,
       format: ui.format, htmlOptions: htmlOptions(), filters: filtersPayload(),
     });
@@ -648,7 +662,7 @@
       return;
     }
     render(r);
-    applyMode(ui.mode || 'single'); // also refreshes the "since last export" hint for this channel
+    applyMode(ui.mode || 'single'); // also refreshes the "Unread" hint for this channel
     if (els.filtersDrawer.open) loadRoles(false);
     if (r.state && (r.state.status === 'running' || r.state.status === 'paused' || r.state.exporting || r.state.batch?.active)) startPolling();
   }

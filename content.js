@@ -136,8 +136,10 @@
     threadsDone: 0,
     currentThread: null,
     batch: null,             // multi-channel batch progress (see runBatchJob)
-    sinceLastExport: false,  // start each channel right after its last completed export
-    newestTs: null,          // newest in-range message seen (filters aside), for the next "since last export"
+    newOnly: false,          // "Unread": start at Discord's NEW marker, else after the last export
+    newFrom: null,           // where that start came from: 'marker' | 'export' | 'none'
+    startId: null,           // first unread message (inclusive) when starting at the NEW marker
+    newestTs: null,          // newest in-range message seen (filters aside), recorded as the last export
     empty: false,            // the run found no messages to export, so nothing was downloaded
   };
 
@@ -184,8 +186,9 @@
       threadsTotal: state.threadsTotal,
       threadsDone: state.threadsDone,
       currentThread: state.currentThread,
-      batch: state.batch ? { active: state.batch.active, index: state.batch.index, total: state.batch.total, channelName: state.batch.channelName, phase: state.batch.phase, percent: state.batch.percent, done: state.batch.done, failed: state.batch.failed, empty: state.batch.empty, messages: state.batch.messages, zipPercent: state.batch.zipPercent } : null,
-      sinceLastExport: state.sinceLastExport,
+      batch: state.batch ? { active: state.batch.active, index: state.batch.index, total: state.batch.total, channelName: state.batch.channelName, phase: state.batch.phase, percent: state.batch.percent, done: state.batch.done, failed: state.batch.failed, empty: state.batch.empty, skipped: state.batch.skipped, messages: state.batch.messages, zipPercent: state.batch.zipPercent } : null,
+      newOnly: state.newOnly,
+      newFrom: state.newFrom,
       empty: state.empty,
       filtersActive: Boolean(state.filters?.active),
       filterSummary: state.filters?.active && self.DCEFilterEngine ? self.DCEFilterEngine.describe(state.filters) : [],
@@ -229,7 +232,9 @@
       threadsTotal: 0, threadsDone: 0, currentThread: null,
       batch: null,
       printHtml: null, // release the previous print view's HTML
-      sinceLastExport: Boolean(opts.sinceLastExport),
+      newOnly: Boolean(opts.newOnly),
+      newFrom: null,
+      startId: null,
       newestTs: null,
       empty: false,
     });
@@ -432,6 +437,7 @@
     const ts = Date.parse(m.timestamp);
     if (Number.isNaN(ts)) return 'skip';
     if (state.startMs !== null && ts < state.startMs) return 'stop';
+    if (state.startId && U.compareSnowflakes(m.id, state.startId) < 0) return 'stop';
     if (ts > state.endMs) return 'skip';
     if (state.newestTs === null || ts > state.newestTs) state.newestTs = ts;
     if (state.seen.has(m.id)) return 'skip';
@@ -603,9 +609,30 @@
     return info;
   }
 
-  // ---------- "New since last export" marks ----------
+  // ---------- "Unread" start points ----------
+  // Discord draws a NEW divider above the first unread message of the open channel,
+  // and each message row has the id chat-messages-<channelId>-<messageId>.
+  // Returns channelId → first unread message id.
+  function findNewMarkers() {
+    const found = new Map();
+    for (const bar of document.querySelectorAll('[id="---new-messages-bar"], [role="separator"][class*="isUnread"]')) {
+      const list = bar.closest('[data-list-id="chat-messages"], ol') || document;
+      for (const row of list.querySelectorAll('[id^="chat-messages-"]')) {
+        if (!(bar.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING)) continue;
+        const m = /^chat-messages-(\d+)-(\d+)$/.exec(row.id);
+        if (m && !found.has(m[1])) found.set(m[1], m[2]);
+        break;
+      }
+    }
+    return found;
+  }
+
+  // With many unread messages Discord shows a "new messages" bar at the top of the chat
+  // but has not loaded the divider yet.
+  const unreadBarShown = () => Boolean(document.querySelector('[class*="newMessagesBar"]'));
+
   // Per channel (or forum) we keep the timestamp of the newest message a completed
-  // export covered. Exporting "since last export" starts just after it.
+  // export covered. Without a NEW marker, "Unread" starts just after it.
   const markKey = (channelId) => `lastExport:${channelId}`;
 
   async function readMarks(channelIds) {
@@ -613,10 +640,20 @@
     catch (_) { return {}; }
   }
 
-  /** Start of a "since last export" run for one channel: after its mark, or all time without one. */
-  function sinceStart(marks, channelId) {
+  /** Where an "Unread" export of a channel starts. from: 'marker' | 'export' | 'none' (nothing to start from). */
+  function unreadStart(channelId, marks, markers) {
+    const first = markers.get(channelId);
+    if (first) return { from: 'marker', startId: first, startMs: msFromSnowflake(first) };
     const mark = marks[markKey(channelId)];
-    return Number.isFinite(mark?.ts) ? mark.ts + 1 : null;
+    if (Number.isFinite(mark?.ts)) return { from: 'export', startId: null, startMs: mark.ts + 1, at: mark.at };
+    return { from: 'none', startId: null, startMs: null };
+  }
+
+  /** unreadStart for a single-channel export; from is 'unloaded' while the open channel's marker isn't loaded. */
+  async function singleUnreadStart(channelId, markers = findNewMarkers()) {
+    const plan = unreadStart(channelId, await readMarks([channelId]), markers);
+    if (plan.from !== 'marker' && channelId === parseContext()?.channelId && unreadBarShown()) plan.from = 'unloaded';
+    return plan;
   }
 
   /** Remember what a completed export covered. Never moves a channel's mark backwards. */
@@ -649,7 +686,14 @@
       if (['html', 'zip', 'pdf', 'md', 'txt'].includes(state.format) || wantsRoles) await loadGuildLookups(token);
       compileFilters();
       const info = await prepareChannel(token);
-      if (state.sinceLastExport) state.startMs = sinceStart(await readMarks([state.channelId]), state.channelId);
+      if (state.newOnly) {
+        const plan = await singleUnreadStart(state.channelId);
+        if (plan.from === 'unloaded') throw new Error('Discord has not loaded the NEW marker yet. Click the new messages bar at the top of the chat, then export again.');
+        state.newFrom = plan.from;
+        if (plan.from === 'none') { state.status = 'done'; return; } // never fall back to a full export
+        state.startMs = plan.startMs;
+        state.startId = plan.startId;
+      }
 
       let result;
       if (info?.isForum) {
@@ -688,7 +732,9 @@
     state.phase = 'scraping';
     state.startedAt = Date.now();
     const exportFmt = ['json', 'csv', 'md', 'txt', 'html'].includes(fmt) ? fmt : 'html';
-    const since = state.sinceLastExport ? await readMarks(channels.map((ch) => ch.id)) : null;
+    const marks = state.newOnly ? await readMarks(channels.map((ch) => ch.id)) : null;
+    const markers = state.newOnly ? findNewMarkers() : null; // only the open channel can have one
+    const skipped = new Set();   // "Unread" with no NEW marker and no earlier export
     const completed = new Map(); // channelId → { newestTs, startMs } for fully scraped channels
 
     try {
@@ -710,7 +756,12 @@
           state.messages = []; state.seen = new Set(); state.oldestTs = null; state.scanned = 0; state.matched = 0;
           state.threadsTotal = 0; state.threadsDone = 0; state.currentThread = null; state.newestTs = null;
           state.channelId = ch.id; state.channelName = ch.name;
-          if (since) state.startMs = sinceStart(since, ch.id);
+          if (marks) {
+            const plan = unreadStart(ch.id, marks, markers);
+            if (plan.from === 'none') { skipped.add(ch.id); state.batch.skipped++; return []; }
+            state.startMs = plan.startMs;
+            state.startId = plan.startId;
+          }
           state.channelInfo = await resolveChannelInfo(ch.id, token);
           state.batch.percent = 0;
           const tick = setInterval(() => report({ percent: Math.round(publicState().progress * 100), count: state.messages.length }), 500);
@@ -724,7 +775,7 @@
         },
         exportChannel: async (ch, msgs) => {
           // No messages (or nothing new): leave the channel out of the ZIP; manifest.json still lists it.
-          if (!msgs.length) { state.batch.empty++; return null; }
+          if (!msgs.length) { if (!skipped.has(ch.id)) state.batch.empty++; return null; }
           const blob = await renderSimple(exportFmt, msgs, state.htmlOptions);
           state.batch.done++; state.batch.messages += msgs.length;
           return { ext: exportFmt, data: blob };
@@ -733,7 +784,7 @@
       state.batch.failed = result.results.filter((r) => r.error).length;
       state.batch.results = result.results;
       state.phase = 'idle';
-      const range = since ? `new_${fmtDate(state.endMs)}` : `${fmtDate(state.startMs ?? Date.now())}_to_${fmtDate(state.endMs)}`;
+      const range = marks ? `unread_${fmtDate(state.endMs)}` : `${fmtDate(state.startMs ?? Date.now())}_to_${fmtDate(state.endMs)}`;
       const filename = `server_export_${safeFilename(state.guildName || state.guildId, 60, true)}_${range}.zip`;
       // No messages anywhere: skip the download (unless failures or a stop need the manifest).
       if (!state.batch.messages && !state.batch.failed && !state.cancelRequested) state.empty = true;
@@ -986,7 +1037,7 @@
             htmlOptions: msg.htmlOptions,
             filters: msg.filters || null,
             forumAll: msg.forumAll !== false,
-            sinceLastExport: msg.sinceLastExport,
+            newOnly: msg.newOnly,
           });
           sendResponse({ ok: true, state: publicState() });
           runJob().then(async () => {
@@ -994,7 +1045,7 @@
             try {
               if (!state.messages.length) {
                 state.empty = true; // never download an empty file
-                await recordMark(state.channelId, state.newestTs, state.startMs);
+                if (state.newFrom !== 'none') await recordMark(state.channelId, state.newestTs, state.startMs);
                 return;
               }
               const r = await exportNow(state.format);
@@ -1005,6 +1056,14 @@
               state.exporting = false; state.phase = 'idle';
             }
           });
+          break;
+        }
+        case 'UNREAD_START': {
+          // Popup hint: where "Unread" would start for msg.channelId, and whether the open channel has a NEW marker.
+          const markers = findNewMarkers();
+          const open = parseContext()?.channelId;
+          const plan = await singleUnreadStart(msg.channelId, markers);
+          sendResponse({ ok: true, ...plan, openMarker: Boolean(open && markers.has(open)) });
           break;
         }
         case 'GET_CHANNEL_TREE': {
@@ -1039,10 +1098,10 @@
             channelId: channels[0].id, guildId,
             startMs: msg.startMs ?? null, endMs: msg.endMs ?? Date.now(),
             format: msg.format, htmlOptions: msg.htmlOptions, filters: msg.filters || null, forumAll: true,
-            sinceLastExport: msg.sinceLastExport,
+            newOnly: msg.newOnly,
           });
           state.guildName = msg.guildName || null;
-          state.batch = { active: true, index: 0, total: channels.length, channelName: channels[0].name, phase: 'scrape', percent: 0, done: 0, failed: 0, empty: 0, messages: 0, zipPercent: 0, results: null, filename: null, cancelled: false };
+          state.batch = { active: true, index: 0, total: channels.length, channelName: channels[0].name, phase: 'scrape', percent: 0, done: 0, failed: 0, empty: 0, skipped: 0, messages: 0, zipPercent: 0, results: null, filename: null, cancelled: false };
           sendResponse({ ok: true, state: publicState() });
           runBatchJob(channels, msg.format);
           break;

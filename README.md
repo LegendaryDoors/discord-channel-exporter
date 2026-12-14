@@ -53,7 +53,7 @@ If you run a server and want an officially supported, always-on archive, a **bot
 ## Features
 
 - **Auto-detects context** from the tab URL: server channel, voice-channel text chat, DM / group DM, thread, forum post. Shows the resolved channel type in the popup.
-- **Date ranges:** Last 30 / 90 / 365 days, This quarter, All time, custom start/end dates, or **New since last export** (only messages posted after the last export of that channel).
+- **Date ranges:** Last 30 / 90 / 365 days, This quarter, All time, custom start/end dates, or **Unread** (starts at Discord's NEW marker, or after the last export of that channel).
 - **Seven export formats:** JSON · CSV · Clean Markdown (YAML front-matter, LLM/docs-friendly) · Plain text · HTML transcript · PDF (print view) · ZIP archive.
 - **HTML transcript** that looks like Discord: message grouping, avatars, markdown, mentions, custom/animated emoji, jumbomoji, stickers, embeds, replies, reactions, attachments, voice-message player, plus an **in-file search bar, filter pills, lightbox and dark/light toggle** — all inline, zero external dependencies, opens offline.
 - **Offline ZIP archive:** `index.html` + `messages.json` + `messages.csv` + every avatar, emoji, sticker and attachment downloaded locally.
@@ -112,7 +112,7 @@ Firefox installs updates automatically.
 |---|---|
 | **Server / Channel / Type** | Auto-detected from the URL. Types: text, announcement, voice/stage text chat, DM, group DM, thread, forum post, forum. |
 | **Scrape all forum posts / threads** | Shown on forum channels and posts inside them. On: enumerate and scrape every post. Off: only the post you have open. |
-| **Date range** | Presets, **New since last export**, or custom `YYYY-MM-DD` (interpreted in your local timezone: start of start-day → end of end-day). |
+| **Date range** | Presets, **Unread**, or custom `YYYY-MM-DD` (interpreted in your local timezone: start of start-day → end of end-day). |
 | **Format** | See [Export formats](#export-formats). |
 | **Images** (HTML / PDF) | *Link external URLs* — small file, images load from Discord's CDN (those links **expire**). *Embed (Base64)* — larger file, works offline forever. |
 | **Theme** (HTML / PDF / ZIP) | Discord Dark (default) or Light. The HTML file also has its own in-page toggle. |
@@ -127,11 +127,13 @@ Scraping walks **backwards** from the end date. "All time" on a busy channel can
 
 If an export finds no messages (nothing in the range, or nothing matching your filters), no file is downloaded and the popup says so.
 
-**New since last export** continues from where the last completed export of the channel ended, so you only get messages posted since then. The popup shows when that export happened. It is remembered per channel (a forum counts as one channel) in this browser profile.
+**Unread** starts at the NEW marker Discord shows in the open channel, so you get the messages Discord shows as new. If the channel has no NEW marker (for example you already read it), it starts after your last completed export of that channel instead. The popup says which one it will use before you start.
 
-- A channel that was never exported here is exported in full (all time).
-- Exports stopped with **Cancel / Save** don't count, so the next run starts from the last complete one.
-- Advanced Filters still apply to what's new. Messages that didn't match are not picked up again later.
+- With neither a NEW marker nor an earlier export, nothing is exported. Use another range for the first export.
+- With many unread messages Discord may not have loaded the marker yet. Click the new messages bar at the top of the chat first.
+- Exports stopped with **Cancel / Save** don't count as a last export.
+- Advanced Filters still apply. Messages that didn't match are not picked up again later.
+- Last exports are remembered per channel (a forum counts as one channel) in this browser profile.
 
 ### Export formats
 
@@ -168,7 +170,7 @@ Open the **Advanced Filters** drawer. Groups are ANDed; inside the media group t
 Switch to the **Batch Exporter** tab while on any channel of the server:
 
 1. **Load channels** fetches the server's channel list and renders a collapsible **category tree** with checkboxes (text, announcement, forum and voice-text channels; threads are included via their forum). Use **Select all text channels** / **Deselect all** or tick categories.
-2. Date range, format, theme/embed options and Advanced Filters apply to every channel. ZIP / PDF fall back to HTML inside the archive. With **New since last export**, each channel starts after its own last export.
+2. Date range, format, theme/embed options and Advanced Filters apply to every channel. ZIP / PDF fall back to HTML inside the archive. With **Unread**, the open channel starts at its NEW marker and the others after their own last export. Channels never exported here are skipped.
 3. **Start Batch** processes the channels **strictly one after another** (and forum posts one after another inside that) so you never hit Discord with concurrent requests. Progress: `Scraping Channel 3 of 12 (#announcements)… [45%]`.
 4. You get one `server_export_<guild>_<range>.zip` — see [ZIP archive layout](#zip-archive-layout). Channels that fail (e.g. 403 — no permission) are recorded in `manifest.json` and the queue continues. Channels with no messages get no file (they are still listed in `manifest.json`), and if no channel has any, nothing is downloaded. **Cancel / Save** stops after the current channel and still downloads the archive.
 
@@ -216,7 +218,7 @@ A 50-channel server over "All time" is a lot of requests and a long wait. Start 
 
 - The extension makes requests **only to `discord.com` / `cdn.discordapp.com` / `media.discordapp.net`**, with the same session Chrome already has for your Discord tab.
 - Your session token is read from the page (Discord hides `localStorage`; the MAIN-world bridge recovers it via a same-origin iframe) and used **only** as the `Authorization` header on those requests. It is **never** persisted to storage, logged, or sent anywhere else. Search the code: `token-bridge.js` and `content.js` are the only places it appears.
-- `chrome.storage.local` holds only your UI preferences (date preset, format, theme, filter settings) and, for **New since last export**, the IDs of channels you've exported with the time of the newest message each export covered. No message content is stored by the extension — exports go straight to a downloaded file.
+- `chrome.storage.local` holds only your UI preferences (date preset, format, theme, filter settings) and, for **Unread**, the IDs of channels you've exported with the time of the newest message each export covered. No message content is stored by the extension — exports go straight to a downloaded file.
 - There is no analytics, telemetry, update-check or remote code. JSZip is bundled locally (`lib/jszip.min.js`) because MV3 forbids remote scripts.
 - Exported files are yours to look after. They may contain other people's personal details — see [Intended use](#intended-use-and-what-to-avoid).
 
